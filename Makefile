@@ -22,10 +22,11 @@ GBC_SRCS = src/gbc/sram_driver.c \
 BUILD_DIR = build
 TEST_BIN = $(BUILD_DIR)/test_runner
 ROM_BIN = $(BUILD_DIR)/doblelingo.gbc
+ROM_ZIP = $(BUILD_DIR)/doblelingo.zip
 
-.PHONY: all test rom verify clean
+.PHONY: all test rom zip verify clean
 
-all: test rom
+all: test rom zip
 
 $(BUILD_DIR):
 	mkdir -p $(BUILD_DIR)
@@ -37,8 +38,12 @@ test: $(BUILD_DIR)
 rom: $(BUILD_DIR)
 	$(LCC) $(LCC_FLAGS) -o $(ROM_BIN) $(CORE_SRCS) $(ASSET_SRCS) $(GBC_SRCS)
 
-verify: rom
+zip: rom
+	python3 -c 'import zipfile; zf = zipfile.ZipFile("$(ROM_ZIP)", "w", zipfile.ZIP_DEFLATED); zf.write("$(ROM_BIN)", arcname="doblelingo.gbc"); zf.close()'
+
+verify: rom zip
 	python3 scripts/verify_rom.py $(ROM_BIN)
+	python3 tests/test_rom_packaging.py -v
 
 clean:
 	rm -rf $(BUILD_DIR)
