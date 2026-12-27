@@ -68,7 +68,6 @@ zip: rom
 verify: rom zip
 	python3 scripts/verify_rom.py $(ROM_BIN)
 	python3 tests/test_rom_packaging.py -v
-
 assets-gba:
 	python3 scripts/gen_gba_assets.py
 
