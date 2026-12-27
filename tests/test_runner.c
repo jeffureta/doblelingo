@@ -8,7 +8,10 @@
 #include "core/curriculum.h"
 #include "core/quiz_engine.h"
 #include "core/progress.h"
+#include "core/mistake_log.h"
+#include "core/flashcard.h"
 #include "core/save_codec.h"
+#include "core/title_screen.h"
 
 static int g_passed = 0;
 static int g_failed = 0;
@@ -187,6 +190,126 @@ static void test_save_codec_roundtrip_and_corruption(void) {
     g_passed++;
 }
 
+static void test_mistake_log_add_dedup_remove(void) {
+    MistakeLog log;
+    mistake_log_init(&log);
+    ASSERT_EQ(mistake_log_count(&log), 0, "starts empty");
+
+    mistake_log_add(&log, 0, 2);
+    mistake_log_add(&log, 1, 4);
+    mistake_log_add(&log, 0, 2); /* duplicate ignored */
+    ASSERT_EQ(mistake_log_count(&log), 2, "deduplicated count is 2");
+
+    const MistakeEntry *e0 = mistake_log_get(&log, 0);
+    ASSERT_TRUE(e0 != NULL && e0->unit_index == 0 && e0->phrase_index == 2, "entry 0 matches");
+
+    ASSERT_TRUE(mistake_log_remove(&log, 0, 2), "removes existing entry");
+    ASSERT_EQ(mistake_log_count(&log), 1, "count decremented after remove");
+    ASSERT_TRUE(!mistake_log_remove(&log, 5, 5), "remove missing returns false");
+
+    /* Fill beyond MAX_MISTAKES to verify eviction/cap */
+    for (uint8_t i = 0; i < MAX_MISTAKES + 4u; i++) {
+        mistake_log_add(&log, (uint8_t)(i / 10u), (uint8_t)(i % 10u));
+    }
+    ASSERT_EQ(mistake_log_count(&log), MAX_MISTAKES, "capped at MAX_MISTAKES");
+    g_passed++;
+}
+
+static void test_flashcard_session_flow(void) {
+    FlashcardSession fs;
+    flashcard_start(&fs, 2u, 9u);
+    ASSERT_EQ(fs.unit_index, 2u, "unit index");
+    ASSERT_EQ(fs.current_index, 0u, "starts at 0");
+    ASSERT_TRUE(!fs.show_back, "starts on front (ES)");
+
+    flashcard_flip(&fs);
+    ASSERT_TRUE(fs.show_back, "flipped to back (EN)");
+
+    flashcard_next(&fs);
+    ASSERT_EQ(fs.current_index, 1u, "advanced to 1");
+    ASSERT_TRUE(!fs.show_back, "resets to front on next");
+
+    flashcard_prev(&fs);
+    ASSERT_EQ(fs.current_index, 0u, "back to 0");
+    flashcard_prev(&fs);
+    ASSERT_EQ(fs.current_index, 8u, "wraps to last card");
+
+    flashcard_next(&fs);
+    ASSERT_EQ(fs.current_index, 0u, "wraps to first card");
+    g_passed++;
+}
+
+static void test_save_codec_v2_roundtrip_and_corruption(void) {
+    SaveDataV2 src, dst;
+    progress_init_default(&src.progress);
+    src.progress.total_xp = 510u;
+    src.progress.streak = 7u;
+    src.progress.unlocked_mask = 0x1Fu;
+    src.progress.completed_mask = 0x0Fu;
+    src.bgm_enabled = false;
+    mistake_log_init(&src.mistakes);
+    mistake_log_add(&src.mistakes, 0u, 3u);
+    mistake_log_add(&src.mistakes, 4u, 1u);
+
+    uint8_t buf[SAVE_SIZE_V2];
+    save_encode_v2(&src, buf);
+    ASSERT_TRUE(save_decode_v2(buf, &dst), "valid v2 buffer decodes");
+    ASSERT_EQ(dst.progress.total_xp, 510u, "v2 xp");
+    ASSERT_EQ(dst.progress.streak, 7u, "v2 streak");
+    ASSERT_EQ(dst.progress.unlocked_mask, 0x1Fu, "v2 unlocked");
+    ASSERT_EQ(dst.progress.completed_mask, 0x0Fu, "v2 completed");
+    ASSERT_TRUE(!dst.bgm_enabled, "v2 bgm_enabled");
+    ASSERT_EQ(mistake_log_count(&dst.mistakes), 2u, "v2 mistakes count");
+    ASSERT_EQ(mistake_log_get(&dst.mistakes, 1u)->unit_index, 4u, "v2 mistake 1 unit");
+    ASSERT_EQ(mistake_log_get(&dst.mistakes, 1u)->phrase_index, 1u, "v2 mistake 1 phrase");
+
+    buf[12] ^= 0xFFu;
+    ASSERT_TRUE(!save_decode_v2(buf, &dst), "corrupt v2 rejected");
+    ASSERT_EQ(dst.progress.total_xp, 0u, "v2 default xp on corrupt");
+    ASSERT_TRUE(dst.bgm_enabled, "v2 default bgm on on corrupt");
+    ASSERT_EQ(mistake_log_count(&dst.mistakes), 0u, "v2 empty mistakes on corrupt");
+    g_passed++;
+}
+
+static void test_title_screen_init_and_labels(void) {
+    TitleScreenState s;
+    title_screen_init(&s, false, true);
+    ASSERT_EQ(s.selected_button, TITLE_BTN_PRIMARY, "defaults to primary button");
+    ASSERT_TRUE(!s.has_save, "has_save false");
+    ASSERT_TRUE(s.bgm_enabled, "bgm enabled");
+    ASSERT_TRUE(strcmp(title_screen_primary_label(&s), "GET STARTED") == 0, "new game label");
+    ASSERT_TRUE(strcmp(title_screen_secondary_label(&s), "BGM: ON") == 0, "bgm on label");
+
+    title_screen_init(&s, true, false);
+    ASSERT_TRUE(strcmp(title_screen_primary_label(&s), "CONTINUE") == 0, "saved game label");
+    ASSERT_TRUE(strcmp(title_screen_secondary_label(&s), "BGM: OFF") == 0, "bgm off label");
+    g_passed++;
+}
+
+static void test_title_screen_navigation_and_actions(void) {
+    TitleScreenState s;
+    title_screen_init(&s, false, true);
+
+    /* Primary activate starts game */
+    ASSERT_EQ(title_screen_activate(&s), TITLE_ACTION_START, "primary activates start");
+
+    /* Navigate down wraps between 2 buttons */
+    title_screen_move_down(&s);
+    ASSERT_EQ(s.selected_button, TITLE_BTN_SECONDARY, "down selects secondary");
+    ASSERT_EQ(title_screen_activate(&s), TITLE_ACTION_TOGGLE_BGM, "secondary toggles bgm");
+    ASSERT_TRUE(!s.bgm_enabled, "bgm flipped off");
+
+    title_screen_move_down(&s);
+    ASSERT_EQ(s.selected_button, TITLE_BTN_PRIMARY, "down wraps to primary");
+    title_screen_move_up(&s);
+    ASSERT_EQ(s.selected_button, TITLE_BTN_SECONDARY, "up wraps to secondary");
+
+    /* Direct toggle helper */
+    title_screen_toggle_bgm(&s);
+    ASSERT_TRUE(s.bgm_enabled, "bgm toggled back on");
+    g_passed++;
+}
+
 typedef struct {
     const char *name;
     void (*fn)(void);
@@ -201,7 +324,12 @@ int main(int argc, char **argv) {
         { "test_quiz_engine_unique_choices", test_quiz_engine_unique_choices },
         { "test_progress_hearts_and_unlock", test_progress_hearts_and_unlock },
         { "test_progress_fail_at_zero_hearts", test_progress_fail_at_zero_hearts },
-        { "test_save_codec_roundtrip_and_corruption", test_save_codec_roundtrip_and_corruption }
+        { "test_save_codec_roundtrip_and_corruption", test_save_codec_roundtrip_and_corruption },
+        { "test_mistake_log_add_dedup_remove", test_mistake_log_add_dedup_remove },
+        { "test_flashcard_session_flow", test_flashcard_session_flow },
+        { "test_save_codec_v2_roundtrip_and_corruption", test_save_codec_v2_roundtrip_and_corruption },
+        { "test_title_screen_init_and_labels", test_title_screen_init_and_labels },
+        { "test_title_screen_navigation_and_actions", test_title_screen_navigation_and_actions }
     };
     size_t count = sizeof(tests) / sizeof(tests[0]);
     for (size_t i = 0; i < count; i++) {
